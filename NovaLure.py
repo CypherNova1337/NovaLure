@@ -9,11 +9,13 @@ import shlex
 import shutil
 import tempfile
 import argparse
+import queue
+import threading
 from urllib.parse import urlparse, quote, parse_qs, urlencode, urlunparse
 from datetime import datetime
 import requests
 
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 
 # --- Script Configuration ---
 # Paths to external tools. Ensure they are in your system's PATH
@@ -222,10 +224,38 @@ def start_interactsh_client(server_url):
         r"\[INF\]\s+([a-zA-Z0-9][\w.-]*\.oast\.[a-z]{2,})\b"
     )
     
-    start_time = time.time()
-    line_buffer = [] 
+    # Read the client's stdout on a background thread for the whole run.
+    # With -json the client writes every interaction to stdout *before* the
+    # -o file; if nobody drains the pipe it fills up (~64 KB) and the client
+    # blocks, so later hits never reach the hits file. The thread also lets the
+    # setup wait below time out even when the client prints nothing at all.
+    setup_lines = queue.Queue()
+    setup_done = threading.Event()
 
-    for line in iter(interactsh_process.stdout.readline, ''):
+    def _pump_client_output(stream):
+        for raw in iter(stream.readline, ''):
+            if not setup_done.is_set():
+                setup_lines.put(raw)
+        setup_lines.put(None)  # end of stream
+
+    threading.Thread(target=_pump_client_output, args=(interactsh_process.stdout,), daemon=True).start()
+
+    setup_timeout = 25
+    start_time = time.time()
+    line_buffer = []
+
+    while True:
+        remaining = setup_timeout - (time.time() - start_time)
+        try:
+            line = setup_lines.get(timeout=max(remaining, 0.1))
+        except queue.Empty:
+            setup_done.set()
+            console_log("Timed out waiting for Interactsh domain from client output.", level="ERROR")
+            console_log(f"Last few lines from interactsh-client before timeout: \n" + "\n".join(line_buffer), level="DEBUG")
+            interactsh_process.terminate()
+            return False
+        if line is None:
+            break
         original_line_stripped = line.strip()
         line_for_regex = ANSI_ESCAPE_REGEX.sub('', original_line_stripped)
         
@@ -243,7 +273,8 @@ def start_interactsh_client(server_url):
             console_log(f"Regex match successful on cleaned line: '{line_for_regex}'", level="DEBUG")
             captured_domain = match.group(1) 
             if captured_domain: 
-                interactsh_base_domain = captured_domain.strip()
+                interactsh_base_domain = captured_domain.strip().lower()
+                setup_done.set()  # the reader thread keeps draining stdout from here on
                 console_log(f"Captured Interactsh base domain: {interactsh_base_domain}", level="SUCCESS_IMPORTANT")
                 return True 
             else:
@@ -255,25 +286,14 @@ def start_interactsh_client(server_url):
                  console_log(f"Line looked like OAST domain but specific regex didn't match cleaned line: '{line_for_regex}'", level="DEBUG")
                  console_log(f"    Original line (repr for hidden chars check): {repr(original_line_stripped)}", level="DEBUG")
 
-        if time.time() - start_time > 25: 
-            console_log("Timed out waiting for Interactsh domain from client output.", level="ERROR")
-            console_log(f"Last few lines from interactsh-client before timeout: \n" + "\n".join(line_buffer), level="DEBUG")
-            interactsh_process.terminate()
-            return False
-        
-        process_poll_result = interactsh_process.poll()
-        if process_poll_result is not None: 
-            console_log(f"interactsh-client terminated unexpectedly during setup with code {process_poll_result}.", level="ERROR")
-            console_log(f"Last few lines from interactsh-client before exit: \n" + "\n".join(line_buffer), level="DEBUG")
-            remaining_output = interactsh_process.stdout.read() 
-            if remaining_output:
-                console_log(f"Remaining output from interactsh-client: \n{ANSI_ESCAPE_REGEX.sub('', remaining_output.strip())}", level="DEBUG")
-            return False
-            
-    console_log("Interactsh client stdout stream ended before domain was found (loop finished).", level="ERROR")
-    console_log(f"Last few lines from interactsh-client before stdout stream ended: \n" + "\n".join(line_buffer), level="DEBUG")
-    if interactsh_process.poll() is None: 
-        interactsh_process.terminate() 
+    setup_done.set()
+    exit_code = interactsh_process.poll()
+    if exit_code is not None:
+        console_log(f"interactsh-client terminated unexpectedly during setup with code {exit_code}.", level="ERROR")
+    else:
+        console_log("Interactsh client stdout stream ended before domain was found.", level="ERROR")
+        interactsh_process.terminate()
+    console_log(f"Last few lines from interactsh-client: \n" + "\n".join(line_buffer), level="DEBUG")
     return False
 
 def stop_interactsh_client():
@@ -557,23 +577,40 @@ def parse_and_correlate_interactsh_hits(all_tested_payloads_info):
         console_log(f"Error reading/parsing Interactsh hits file {INTERACTSH_TEMP_HITS_FILE}: {e}", level="ERROR")
         return all_tested_payloads_info
 
+    # interactsh reports "full-id" as the host labels up to and including the
+    # correlation-id label, WITHOUT the server domain and with the case the
+    # requester used (e.g. "m1xff-example-com-ts123.<cid>" for a payload sent as
+    # "m1xff-example-com-ts123.<cid>.oast.fun"). Key each test the same way.
+    cid_label = (interactsh_base_domain or "").split(".")[0].lower()
+    tests_by_key = {}
+    for url_payloads_info in all_tested_payloads_info:
+        for test_info in url_payloads_info["tests"]:
+            if test_info and test_info.get("oast_identifier") and cid_label:
+                key = f"{test_info['oast_identifier']}.{cid_label}".lower()
+                tests_by_key.setdefault(key, []).append(test_info)
+
     for hit in hits_data:
-        hit_full_domain_interactsh = hit.get("full-id", hit.get("unique-id", "")) 
-        if not hit_full_domain_interactsh: continue
-        
-        for url_payloads_info in all_tested_payloads_info:
-            for test_info in url_payloads_info["tests"]:
-                if test_info and hit_full_domain_interactsh == test_info.get("oast_full_domain"): 
-                    hit_details = {
-                        "protocol": hit.get("protocol"), "source_ip": hit.get("remote-address"),
-                        "timestamp": hit.get("timestamp"),
-                        "raw_request": hit.get("raw-request", None) if hit.get("protocol") == "http" else None,
-                        "matched_oast_identifier": test_info.get("oast_identifier"),
-                        "is_client_hit": True if NOVALURE_PUBLIC_IP and hit.get("remote-address") == NOVALURE_PUBLIC_IP else False
-                    }
-                    if test_info.get("interactsh_hits") is None: test_info["interactsh_hits"] = []
-                    test_info["interactsh_hits"].append(hit_details)
-                    processed_hits_count += 1
+        hit_full_id = (hit.get("full-id") or "").lower().rstrip(".")
+        if not hit_full_id: continue
+        if hit_full_id in tests_by_key:
+            matched_tests = tests_by_key[hit_full_id]
+        else:
+            # The request may have carried extra labels in front of the payload
+            # (e.g. "www.<payload>"); match on the trailing labels.
+            matched_tests = [t for key, tests in tests_by_key.items()
+                             if hit_full_id.endswith("." + key) for t in tests]
+
+        for test_info in matched_tests:
+            hit_details = {
+                "protocol": hit.get("protocol"), "source_ip": hit.get("remote-address"),
+                "timestamp": hit.get("timestamp"),
+                "raw_request": hit.get("raw-request", None) if hit.get("protocol") in ("http", "https") else None,
+                "matched_oast_identifier": test_info.get("oast_identifier"),
+                "is_client_hit": True if NOVALURE_PUBLIC_IP and hit.get("remote-address") == NOVALURE_PUBLIC_IP else False
+            }
+            if test_info.get("interactsh_hits") is None: test_info["interactsh_hits"] = []
+            test_info["interactsh_hits"].append(hit_details)
+            processed_hits_count += 1
             
     console_log(f"Correlated {processed_hits_count} Interactsh hits.", level="SUCCESS_IMPORTANT" if processed_hits_count > 0 else "INFO")
     return all_tested_payloads_info
@@ -609,9 +646,9 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
                         if any(not hit.get("is_client_hit") for hit in test["interactsh_hits"]):
                             url_had_server_oast_hit = True
                             total_server_oast_interactions += sum(1 for hit in test["interactsh_hits"] if not hit.get("is_client_hit"))
-                        if test.get("method_tag","").startswith("OR_PARAM_") and any(hit.get("protocol") == "http" for hit in test["interactsh_hits"]):
+                        if test.get("method_tag","").startswith("OR_PARAM_") and any(hit.get("protocol") in ("http", "https") for hit in test["interactsh_hits"]):
                             url_had_verified_or_hit = True
-                        elif test.get("open_redirect_found") and any(hit.get("is_client_hit") and hit.get("protocol") == "http" for hit in test["interactsh_hits"]):
+                        elif test.get("open_redirect_found") and any(hit.get("is_client_hit") and hit.get("protocol") in ("http", "https") for hit in test["interactsh_hits"]):
                             url_had_verified_or_hit = True
             if url_had_server_oast_hit: targets_with_server_oast_hits +=1
             if url_had_verified_or_hit: targets_with_verified_or +=1
@@ -634,11 +671,11 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
             has_any_finding_for_url = False
             for test in url_result["tests"]:
                 is_verified_or_header = False
-                if test.get("open_redirect_found") and test.get("interactsh_hits") and any(h.get("is_client_hit") and h.get("protocol")=="http" for h in test["interactsh_hits"]):
+                if test.get("open_redirect_found") and test.get("interactsh_hits") and any(h.get("is_client_hit") and h.get("protocol") in ("http", "https") for h in test["interactsh_hits"]):
                     is_verified_or_header = True
                 
                 is_verified_or_param = False
-                if test.get("method_tag","").startswith("OR_PARAM_") and test.get("interactsh_hits") and any(h.get("protocol")=="http" for h in test["interactsh_hits"]):
+                if test.get("method_tag","").startswith("OR_PARAM_") and test.get("interactsh_hits") and any(h.get("protocol") in ("http", "https") for h in test["interactsh_hits"]):
                     is_verified_or_param = True 
 
                 report_this_test = False
@@ -674,14 +711,14 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
                             f.write(f"    - **Server-Side OAST Interactions ✨:**\n")
                             for hit_num, hit in enumerate(server_side_hits_for_ssrf, 1):
                                 f.write(f"      - **Hit {hit_num}:** Protocol: `{hit.get('protocol')}`, Source IP: `{hit.get('source_ip')}`, Timestamp: `{hit.get('timestamp')}`\n")
-                                if hit.get('raw_request') and hit.get('protocol') == 'http':
+                                if hit.get('raw_request') and hit.get('protocol') in ('http', 'https'):
                                     f.write(f"        - HTTP Request (first 300 chars):\n```http\n{hit['raw_request'][:300].strip()}...\n```\n")
                         
                         if client_side_hits_for_or_verification and (is_verified_or_header or is_verified_or_param):
                             f.write(f"    - **Client-Side OAST Hit (Verifying Redirect):**\n")
                             hit = client_side_hits_for_or_verification[0] 
                             f.write(f"      - Protocol: `{hit.get('protocol')}`, Source IP: `{hit.get('source_ip')}` (Scanner's IP), Timestamp: `{hit.get('timestamp')}`\n")
-                            if hit.get('raw_request') and hit.get('protocol') == 'http':
+                            if hit.get('raw_request') and hit.get('protocol') in ('http', 'https'):
                                 f.write(f"      - HTTP Request (first 300 chars):\n```http\n{hit['raw_request'][:300].strip()}...\n```\n")
                         f.write("\n") 
             if not has_any_finding_for_url:
