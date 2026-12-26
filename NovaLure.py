@@ -9,13 +9,16 @@ import shlex
 import shutil
 import tempfile
 import argparse
+import http.client
+import socket
+import ssl
 import queue
 import threading
-from urllib.parse import urlparse, quote, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, quote, unquote, parse_qs, urlencode, urlunparse
 from datetime import datetime
 import requests
 
-__version__ = "2.3.1"
+__version__ = "2.4.0"
 
 # --- Script Configuration ---
 # Paths to external tools. Ensure they are in your system's PATH
@@ -420,28 +423,30 @@ def generate_oast_identifier(target_url_raw, method_tag_base, param_name=None, p
     full_oast_domain = f"{unique_part}.{interactsh_base_domain}"
     return full_oast_domain, unique_part
 
-def _perform_request_and_analyze(test_info, target_url, req_timeout, headers=None, new_url_for_get=None, allow_redirects_setting=True):
-    """Helper to make request and analyze for reflection/redirects."""
+def _perform_request_and_analyze(test_info, target_url, req_timeout, headers=None, new_url_for_get=None):
+    """Send one probe and look for reflection or a redirect to the payload.
+
+    Redirects are never followed. A Location header that points at the
+    payload already proves an open redirect, and following it would make
+    NovaLure itself call the OAST server, which then looks exactly like a
+    server-side hit. Without following, every interaction comes from the
+    target's side.
+    """
     try:
         url_to_fetch = new_url_for_get if new_url_for_get else target_url
         effective_headers = {"User-Agent": f"NovaLure-OAST-Scanner/{__version__}"}
         if headers:
             effective_headers.update(headers)
 
-        response = requests.get(url_to_fetch, headers=effective_headers, timeout=req_timeout, 
-                                allow_redirects=allow_redirects_setting, verify=False)
-        
+        response = requests.get(url_to_fetch, headers=effective_headers, timeout=req_timeout,
+                                allow_redirects=False, verify=False)
+
         test_info["status_code"] = response.status_code
 
-        if not allow_redirects_setting and response.status_code in [301, 302, 303, 307, 308] and response.headers.get("Location"):
-            if test_info.get("oast_full_domain") and test_info["oast_full_domain"] in response.headers["Location"]:
-                test_info["open_redirect_found"] = response.headers["Location"]
-        
-        if allow_redirects_setting:
-            for r_hist in response.history: 
-                if r_hist.status_code in [301, 302, 303, 307, 308] and r_hist.headers.get("Location"):
-                    if test_info.get("oast_full_domain") and test_info["oast_full_domain"] in r_hist.headers["Location"]: 
-                        test_info["open_redirect_found"] = r_hist.headers["Location"]; break
+        location = response.headers.get("Location", "")
+        oast = (test_info.get("oast_full_domain") or "").lower()
+        if response.is_redirect and oast and oast in unquote(location).lower():
+            test_info["open_redirect_found"] = location
         
         if test_info.get("oast_full_domain") and test_info["oast_full_domain"] in response.text: 
             test_info["reflection_in_body"] = True
@@ -449,6 +454,28 @@ def _perform_request_and_analyze(test_info, target_url, req_timeout, headers=Non
     except requests.exceptions.Timeout: test_info["errors"].append("Request timed out."); test_info["status_code"] = "Timeout"
     except requests.exceptions.RequestException as e: test_info["errors"].append(str(e)); test_info["status_code"] = "Request Error"
     except Exception as e: test_info["errors"].append(f"Unexpected error: {str(e)}"); test_info["status_code"] = "Unexpected Script Error"
+
+
+def send_absolute_form(target_url, request_target, timeout):
+    """Send GET with an absolute URL as the request target (RFC 9112 3.2.2).
+
+    Proxies and some backends fetch whatever that URL names. Done with the
+    standard library so it needs no external curl.
+    """
+    parsed = urlparse(target_url)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    kwargs = {"timeout": timeout}
+    if parsed.scheme == "https":
+        kwargs["context"] = ssl._create_unverified_context()
+    conn = conn_cls(parsed.hostname, parsed.port, **kwargs)
+    try:
+        conn.putrequest("GET", request_target, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", parsed.netloc)
+        conn.putheader("User-Agent", f"NovaLure-OAST-Scanner/{__version__}")
+        conn.endheaders()
+        return conn.getresponse().status
+    finally:
+        conn.close()
 
 
 def fuzz_get_parameters_for_open_redirect(target_url, req_timeout, common_params_list, payload_patterns_list):
@@ -488,7 +515,7 @@ def fuzz_get_parameters_for_open_redirect(target_url, req_timeout, common_params
             fuzzed_url = urlunparse((parsed_target_url.scheme, parsed_target_url.netloc, parsed_target_url.path, parsed_target_url.params, new_query_string, parsed_target_url.fragment))
             
             console_log(f"      Testing OR Payload {i+1}: {fuzzed_url}", level="DEBUG")
-            _perform_request_and_analyze(current_test_info, target_url, req_timeout, new_url_for_get=fuzzed_url, allow_redirects_setting=True)
+            _perform_request_and_analyze(current_test_info, target_url, req_timeout, new_url_for_get=fuzzed_url)
             
             findings.append(current_test_info)
             time.sleep(0.05) 
@@ -530,19 +557,12 @@ def test_url_for_oast(target_url, req_timeout, args_cli):
                 current_test_info["sent_payload_value"] = target_for_m4_payload
                 current_test_info["sent_payload_description"] = f"Request-Target: {target_for_m4_payload}"
                 console_log(f"  [{tag}] Sending: {current_test_info['sent_payload_description']}", level="DEBUG")
-                status_code_from_curl = "M4_Status_Error" 
                 try:
-                    curl_m4_cmd = (f"curl -s -L --connect-timeout {int(req_timeout/2)} --max-time {req_timeout} "
-                                   f"-H \"User-Agent: NovaLure-OAST-Scanner/{__version__}\" "
-                                   f"\"{target_url}\" --request-target \"{target_for_m4_payload}\" -o /dev/null -w \"%%{{http_code}}\"")
-                    process_result = subprocess.run(shlex.split(curl_m4_cmd), capture_output=True, text=True, timeout=req_timeout + 2)
-                    if process_result.stderr: current_test_info["errors"].append(f"curl stderr: {process_result.stderr.strip()}")
-                    status_code_str = process_result.stdout.strip()
-                    status_code_from_curl = int(status_code_str) if status_code_str.isdigit() and len(status_code_str) == 3 else (f"cURL_status: {status_code_str}" if status_code_str else "cURL_NoStatusOutput")
-                except subprocess.TimeoutExpired: current_test_info["errors"].append("curl M4 timed out."); status_code_from_curl = "Timeout (curl M4)"
-                except FileNotFoundError: current_test_info["errors"].append("curl not found for M4."); status_code_from_curl = "CurlNotFound (M4)"
-                except Exception as sub_e: current_test_info["errors"].append(f"Curl M4 error: {sub_e}"); status_code_from_curl = "ErrorInCurlExec (M4)"
-                current_test_info["status_code"] = status_code_from_curl
+                    current_test_info["status_code"] = send_absolute_form(target_url, target_for_m4_payload, req_timeout)
+                except socket.timeout:
+                    current_test_info["errors"].append("Request-Target probe timed out."); current_test_info["status_code"] = "Timeout"
+                except (OSError, http.client.HTTPException) as m4_e:
+                    current_test_info["errors"].append(f"Request-Target probe failed: {m4_e}"); current_test_info["status_code"] = "Request Error"
         
         except Exception as e: 
             current_test_info["errors"].append(f"Outer error in {tag}: {str(e)}")
@@ -627,7 +647,7 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
         f.write(f"- **Interactsh Server Used by Client:** `{args.interactsh_server or 'auto-selected (interactsh-client default)'}`\n")
         if interactsh_base_domain: f.write(f"- **Interactsh Base Domain Captured:** `{interactsh_base_domain}`\n")
         if NOVALURE_PUBLIC_IP: f.write(f"- **Scanner Public IP:** `{NOVALURE_PUBLIC_IP}`\n")
-        f.write(f"- **Strict Redirect Reporting (Header Injections):** `{'Enabled' if args.strict_redirects else 'Disabled - Showing Potentials'}`\n")
+        f.write(f"- **Callback Wait After Last Probe:** `{args.wait}s`\n")
         f.write(f"- **Open Redirect Parameter Fuzzing:** `{'Enabled' if args.test_open_redirects else 'Disabled'}`\n")
         f.write("\n---\n\n")
 
@@ -646,17 +666,15 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
                         if any(not hit.get("is_client_hit") for hit in test["interactsh_hits"]):
                             url_had_server_oast_hit = True
                             total_server_oast_interactions += sum(1 for hit in test["interactsh_hits"] if not hit.get("is_client_hit"))
-                        if test.get("method_tag","").startswith("OR_PARAM_") and any(hit.get("protocol") in ("http", "https") for hit in test["interactsh_hits"]):
-                            url_had_verified_or_hit = True
-                        elif test.get("open_redirect_found") and any(hit.get("is_client_hit") and hit.get("protocol") in ("http", "https") for hit in test["interactsh_hits"]):
-                            url_had_verified_or_hit = True
+                    if test.get("open_redirect_found"):
+                        url_had_verified_or_hit = True
             if url_had_server_oast_hit: targets_with_server_oast_hits +=1
             if url_had_verified_or_hit: targets_with_verified_or +=1
         
         f.write(f"- **Total Targets Processed:** {total_targets_tested}\n")
         f.write(f"- **Targets with Server-Side OAST Interactions:** {targets_with_server_oast_hits}\n")
         f.write(f"- **Total Server-Side OAST Interactions Recorded:** {total_server_oast_interactions}\n")
-        f.write(f"- **Targets with Verified Open Redirects (Any OAST Hit for OR tests):** {targets_with_verified_or}\n\n") # Clarified this line
+        f.write(f"- **Targets with Open Redirects (Location points at the payload):** {targets_with_verified_or}\n\n")
         f.write("---\n\n")
         
         f.write("## Detailed Findings\n\n")
@@ -670,18 +688,13 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
 
             has_any_finding_for_url = False
             for test in url_result["tests"]:
-                is_verified_or_header = False
-                if test.get("open_redirect_found") and test.get("interactsh_hits") and any(h.get("is_client_hit") and h.get("protocol") in ("http", "https") for h in test["interactsh_hits"]):
-                    is_verified_or_header = True
-                
-                is_verified_or_param = False
-                if test.get("method_tag","").startswith("OR_PARAM_") and test.get("interactsh_hits") and any(h.get("protocol") in ("http", "https") for h in test["interactsh_hits"]):
-                    is_verified_or_param = True 
+                is_param_test = test.get("method_tag", "").startswith("OR_PARAM_")
+                is_verified_or_param = bool(test.get("open_redirect_found")) and is_param_test
+                is_verified_or_header = bool(test.get("open_redirect_found")) and not is_param_test
 
                 report_this_test = False
                 if test.get("reflection_in_body") or test.get("errors"): report_this_test = True
                 if is_verified_or_header or is_verified_or_param: report_this_test = True
-                if not args.strict_redirects and test.get("open_redirect_found") and not is_verified_or_header and not test.get("method_tag","").startswith("OR_PARAM_") : report_this_test = True
                 if any(not hit.get("is_client_hit") for hit in test.get("interactsh_hits", [])): report_this_test = True
 
                 if report_this_test:
@@ -695,11 +708,9 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
                     
                     if is_verified_or_param:
                         param_name_from_tag = test.get('method_tag','OR_PARAM_').split('OR_PARAM_')[-1]
-                        f.write(f"    - **Verified Open Redirect (Parameter Fuzzing):** Payload `{test.get('sent_payload_value')}` in parameter `{param_name_from_tag}` led to OAST hit.\n")
+                        f.write(f"    - **Open Redirect (Parameter):** Payload `{test.get('sent_payload_value')}` in parameter `{param_name_from_tag}` came back in the Location header: `{test['open_redirect_found']}`\n")
                     elif is_verified_or_header:
-                        f.write(f"    - **Verified Client-Side Open Redirect (Header):** Server redirected to `{test['open_redirect_found']}` (Confirmed by OAST hit from scanner's IP)\n")
-                    elif not args.strict_redirects and test.get("open_redirect_found") and not test.get("method_tag","").startswith("OR_PARAM_") :
-                         f.write(f"    - **Potential Open Redirect To (Server Issued Redirect):** `{test['open_redirect_found']}` (Client-side OAST hit not correlated)\n")
+                        f.write(f"    - **Open Redirect (Header):** Server redirected to `{test['open_redirect_found']}`\n")
                     
                     if test.get("errors"): f.write(f"    - **Errors During Test:** `{test['errors']}`\n")
                     
@@ -714,12 +725,8 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
                                 if hit.get('raw_request') and hit.get('protocol') in ('http', 'https'):
                                     f.write(f"        - HTTP Request (first 300 chars):\n```http\n{hit['raw_request'][:300].strip()}...\n```\n")
                         
-                        if client_side_hits_for_or_verification and (is_verified_or_header or is_verified_or_param):
-                            f.write(f"    - **Client-Side OAST Hit (Verifying Redirect):**\n")
-                            hit = client_side_hits_for_or_verification[0] 
-                            f.write(f"      - Protocol: `{hit.get('protocol')}`, Source IP: `{hit.get('source_ip')}` (Scanner's IP), Timestamp: `{hit.get('timestamp')}`\n")
-                            if hit.get('raw_request') and hit.get('protocol') in ('http', 'https'):
-                                f.write(f"      - HTTP Request (first 300 chars):\n```http\n{hit['raw_request'][:300].strip()}...\n```\n")
+                        if client_side_hits_for_or_verification:
+                            f.write(f"    - **Hits from the scanner's own IP (not counted as server-side):** {len(client_side_hits_for_or_verification)}\n")
                         f.write("\n") 
             if not has_any_finding_for_url:
                 f.write("  - No reportable findings for this target.\n")
@@ -732,7 +739,6 @@ def check_dependencies(args):
     interactsh-client is mandatory (the whole technique depends on it).
     Missing recon tools (assetfinder/httprobe) are not fatal: we warn and
     auto-skip them so the scan can still run on the targets given.
-    curl is only needed for the Request-Target (M4) test; warn if absent.
 
     Returns True if the scan can proceed, False otherwise.
     """
@@ -752,9 +758,6 @@ def check_dependencies(args):
         console_log(f"'{HTTPROBE_PATH}' not found; skipping live-host probing for this run "
                     f"(install it or pass --skip-httprobe to silence this).", level="WARN")
         args.skip_httprobe = True
-
-    if not shutil.which("curl"):
-        console_log("'curl' not found; the Request-Target (M4) test will be skipped.", level="WARN")
 
     return True
 
@@ -778,7 +781,10 @@ def main():
     parser.add_argument("--test-open-redirects", dest="test_open_redirects", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--no-test-open-redirects", dest="test_open_redirects", action="store_false", help="Disable Open Redirect fuzzing in GET parameters (on by default).")
     
-    parser.add_argument("--strict-redirects", action="store_true", default=False, help="Only report header-based Open Redirects if verified by a client-side OAST hit.")
+    # Kept so existing command lines still work: redirects are no longer
+    # followed, so every open redirect is confirmed from its Location header.
+    parser.add_argument("--strict-redirects", action="store_true", default=False, help=argparse.SUPPRESS)
+    parser.add_argument("--wait", type=int, default=30, help="Seconds to keep listening for callbacks after the last probe.\nQueued jobs and webhooks often call back late. Default: 30")
     parser.add_argument("--keep-interactsh-log", action="store_true", help=f"Keep the temporary Interactsh JSON log ({INTERACTSH_TEMP_HITS_FILE}).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress most informational console output.")
@@ -888,8 +894,9 @@ def main():
     else:
         console_log("No live URLs found to test.", level="INFO")
 
-    console_log("OAST payload delivery phase complete. Waiting 10 seconds for any lingering Interactsh interactions...", level="INFO")
-    time.sleep(10) 
+    wait = max(args.wait, 5)  # the client polls every 5 seconds
+    console_log(f"OAST payload delivery phase complete. Waiting {wait} seconds for late callbacks...", level="INFO")
+    time.sleep(wait) 
     stop_interactsh_client() 
     all_scan_results_with_hits = parse_and_correlate_interactsh_hits(all_scan_results)
     scan_end_time = datetime.now()
