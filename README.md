@@ -31,6 +31,9 @@ it's already testing every URL-shaped parameter.
 - **Tests headers as well as parameters**, because `X-Forwarded-Host` and
   friends reach code that trusts them.
 - **Finds open redirects in the same pass**, which uses the same parameters.
+  NovaLure never follows a redirect while probing: a `Location` header that
+  points at the payload is the proof, and not following it means every
+  callback you see really came from the target, not from NovaLure itself.
 - **Writes a Markdown report** you can hand over rather than screenshots of a
   terminal.
 - **Can pull in its own targets** via assetfinder and httprobe, or take a list
@@ -80,13 +83,14 @@ By default NovaLure lets the Interactsh client pick a working public server
 own — worth it on a real engagement, since the public servers are shared and
 some targets block them outright.
 
-**Cut the open-redirect noise**
+**Listen longer for slow callbacks**
 
 ```bash
-python3 NovaLure.py -u example.com --strict-redirects
+python3 NovaLure.py -i targets.txt --wait 120
 ```
 
-Only reports a header-based redirect when an OAST hit confirms it.
+NovaLure keeps listening for 30 seconds after the last probe by default.
+Queued jobs and webhooks can take longer.
 
 ## Options
 
@@ -100,14 +104,15 @@ Only reports a header-based redirect when an OAST hit confirms it.
 | `--skip-assetfinder` | off | Don't run subdomain discovery |
 | `--skip-httprobe` | off | Don't probe for live hosts |
 | `--no-test-open-redirects` | off | Turn off open-redirect fuzzing |
-| `--strict-redirects` | off | Only report header redirects confirmed by a callback |
+| `--wait` | `30` | Seconds to keep listening for callbacks after the last probe |
 | `--keep-interactsh-log` | off | Keep the raw Interactsh JSON |
 | `-v` / `-q` | off | More / less output |
 
 ## Good to know
 
 - **Callbacks can be slow.** Some SSRFs fire from a queue or a cron job minutes
-  or hours later. A quiet run isn't always a negative one.
+  or hours later. Raise `--wait` for those, and remember a quiet run isn't
+  always a negative one.
 - **The public Interactsh server is shared and well known.** Egress filters
   block it, and a quiet result may mean the domain was blocked rather than the
   bug absent. Self-host when it matters.
