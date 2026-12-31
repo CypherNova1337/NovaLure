@@ -719,7 +719,7 @@ def generate_markdown_report(all_tests_results, report_file_path, scan_start_tim
                         server_side_hits_for_ssrf = [h for h in test["interactsh_hits"] if not h.get("is_client_hit")]
                         
                         if server_side_hits_for_ssrf:
-                            f.write(f"    - **Server-Side OAST Interactions ✨:**\n")
+                            f.write(f"    - **Server-Side OAST Interactions:**\n")
                             for hit_num, hit in enumerate(server_side_hits_for_ssrf, 1):
                                 f.write(f"      - **Hit {hit_num}:** Protocol: `{hit.get('protocol')}`, Source IP: `{hit.get('source_ip')}`, Timestamp: `{hit.get('timestamp')}`\n")
                                 if hit.get('raw_request') and hit.get('protocol') in ('http', 'https'):
